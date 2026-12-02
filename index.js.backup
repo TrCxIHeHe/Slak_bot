@@ -1,0 +1,534 @@
+import pkg from '@slack/bolt';
+const { App } = pkg;
+import { WebClient } from '@slack/web-api';
+import { ChatOpenAI } from '@langchain/openai';
+import { ChatPromptTemplate } from '@langchain/core/prompts';
+import express from 'express';
+import dotenv from 'dotenv';
+import axios from 'axios';
+import { load } from 'cheerio';
+
+import { initDatabase, saveMemberAnalysis, markAsSentToSlack, closeDatabase } from './db.js'
+
+dotenv.config();
+
+const log = {
+    info: (msg, ...args) => console.log(`[INFO] ${msg}`, ...args),
+    error: (msg, ...args) => console.log(`[ERROR] ${msg}`, ...args),
+    debug: (msg, ...args) => process.env.NODE_ENV === "development" && console.log(`[DEBUG] ${msg}`, ...args)
+}
+
+class SlackAIAgent {
+    constructor() {
+        this.app = express()
+        this.slack = new App({
+            token: process.env.SLACK_BOT_TOKEN,
+            signingSecret: process.env.SLACK_SIGNING_SECRET,
+            socketMode: true,
+            appToken: process.env.SLACK_APP_TOKEN
+        });
+        this.webClient = new WebClient(process.env.SLACK_BOT_TOKEN);
+        this.openai = new ChatOpenAI({
+            model: "openai/gpt-oss-120b",
+            temperature: 0.1,
+            apiKey: process.env.GROQ_API_KEY,
+            configuration: {
+                baseURL: "https://api.groq.com/openai/v1"
+            }
+        });
+
+        this.setupSlackEvents();
+        this.setupExpress();
+    }
+
+    setupSlackEvents() {
+        this.slack.event('team_join', async ({ event }) => {
+            try {
+                log.info(`New member joined: ${event.user.real_name ||
+                    event.user.name}`)
+                const userInfo = await this.getUserInfo(event.user.id);
+                await this.analyzeAndPostMember(userInfo);
+            } catch (error) {
+                log.error('Error processing team_join:', error.message)
+            }
+        });
+
+        this.slack.event('member_joined_channel', async ({ event }) => {
+            try {
+                if (event.channel_type === 'C') {
+                    log.info(`Member ${event.user} joined channel ${event.channel}`)
+                    const userInfo = await this.getUserInfo(event.user);
+                    await this.analyzeAndPostMember(userInfo)
+                }
+            } catch (error) {
+                log.error('Error processing member_joined_channel:', error.message)
+            }
+        });
+        this.slack.error(async (error) => log.error('Slack error:', error.message))
+    }
+
+    setupExpress() {
+        this.app.use(express.json());
+
+        this.app.get('/health', (req, res) => {
+            res.json({ status: 'healthy', timestamp: new Date().toISOString() });
+        })
+
+        if (process.env.NODE_ENV === 'development') {
+            this.app.post('/test/analyze-member', async (req, res) => {
+                try {
+                    const { memberInfo } = req.body;
+                    if (!memberInfo) return res.status(400).json({ error: 'memberInfo is required' })
+                    const analysis = await this.analyzeAndPostMember(memberInfo);
+                    res.json({ success: true, analysis, timestamp: new Date().toISOString() });
+                } catch (error) {
+                    log.error('Test analysis error:', error.message)
+                    res.status(500).json({ error: 'Analysis failed', message: error.message })
+                }
+            });
+        }
+
+        this.app.use((err, req, res, next) => {
+            log.error('Express error', err.message)
+            res.status(500).json({ error: 'Internal server error' })
+        })
+    }
+
+    async getUserInfo(userId) {
+        const result = await this.webClient.users.info({ user: userId });
+        const user = result.user;
+
+        return {
+            id: user.id,
+            name: user.real_name || user.name,
+            username: user.name,
+            email: user.profile?.email,
+            title: user.profile?.title,
+            timezone: user.tz,
+            profile: {
+                firstName: user.profile?.first_name,
+                lastName: user.profile?.last_name,
+                statusText: user.profile?.status_text
+            }
+        };
+    }
+
+    async analyzeAndPostMember(memberInfo) {
+        let analysisId = null;
+        try {
+            log.info(`Processing member: ${memberInfo.name}`)
+            const researchData = await this.doBasicResearch(memberInfo);
+            log.debug(
+                `Research evidence for ${memberInfo.name}:`,
+                JSON.stringify(researchData, null, 2)
+            );
+            const analysis = await this.analyzeWithAI(memberInfo, researchData);
+            log.info(`Saving analysis to database for ${memberInfo.name}`);
+            analysisId = await saveMemberAnalysis(memberInfo, analysis, researchData);
+            await this.postAnalysisToChannel(memberInfo, analysis, researchData);
+
+            if (analysisId) {
+                await markAsSentToSlack(analysisId);
+                return analysis;
+            }
+        } catch (error) {
+            log.error(`Error processing ${memberInfo.name}:`, error.message);
+            if (analysisId) {
+                log.info(`Analysis ${analysisId} saved to database but not sent to Slack due to error`);
+            }
+            throw error;
+        }
+    }
+
+    async doBasicResearch(memberInfo) {
+        const results = [];
+        try {
+            if (memberInfo.email && !this.isPersonalEmail(memberInfo.email)) {
+                const domain = memberInfo.email.split('@')[1];
+                const companyInfo = await this.getCompanyInfo(domain);
+                if (companyInfo) results.push(companyInfo);
+
+                if (memberInfo.name) {
+                    const githubInfo = await this.getGitHubInfo(memberInfo.name);
+                    if (githubInfo) results.push(githubInfo);
+                }
+            }
+        } catch (error) {
+            log.error('Research error:', error.message);
+        }
+        return results;
+    }
+
+
+    async getCompanyInfo(domain) {
+        try {
+            if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain)) {
+                return null;
+            }
+
+            const url = `https://${domain}`;
+
+            const response = await axios.get(url, {
+                timeout: 10000,
+                maxRedirects: 5,
+                maxContentLength: 2 * 1024 * 1024,
+                responseType: 'text',
+                headers: {
+                    'User-Agent': 'Mozilla/5.0'
+                }
+            });
+
+            const $ = load(response.data);
+
+            $('script, style, noscript, svg, iframe').remove();
+
+            const title = $('title').first().text().trim();
+
+            const description =
+                $('meta[name="description"]').attr('content')?.trim() ||
+                $('meta[property="og:description"]').attr('content')?.trim() ||
+                '';
+
+            const headings = $('h1, h2')
+                .map((_, el) => $(el).text().replace(/\s+/g, ' ').trim())
+                .get()
+                .filter(Boolean);
+
+            const paragraphs = $('main p, article p, p')
+                .map((_, el) => $(el).text().replace(/\s+/g, ' ').trim())
+                .get()
+                .filter(text => text.length > 35);
+
+            const extractedContent = [
+                description,
+                ...headings,
+                ...paragraphs
+            ];
+
+            const content = [...new Set(extractedContent)]
+                .filter(Boolean)
+                .join('\n')
+                .slice(0, 3500);
+
+            if (!content) {
+                log.info(`No meaningful website content extracted from ${domain}`);
+                return null;
+            }
+
+            return {
+                url: response.request?.res?.responseUrl || url,
+                title: title || domain,
+                content: content,
+                type: 'company_website'
+            };
+
+        } catch (error) {
+            log.error(`Could not research ${domain}:`, error.message);
+            return null;
+        }
+    }
+
+
+    async getGitHubInfo(name) {
+        try {
+            const response = await axios.get(
+                `https://api.github.com/search/users?q=${encodeURIComponent(name)}`,
+                { timeout: 5000 }
+            );
+
+            if (response.data.items && response.data.items.length > 0) {
+                const user = response.data.items[0];
+                return {
+                    url: user.html_url,
+                    title: `GitHub: ${user.login}`,
+                    content: `${user.public_repos} public repositories`,
+                    type: 'github'
+                }
+            }
+        } catch (error) {
+            log.debug('GitHub search error:', error.message)
+        }
+        return null;
+    }
+
+
+    async analyzeWithAI(memberInfo, researchData) {
+
+        const prompt = ChatPromptTemplate.fromTemplate(
+            `You are a conservative B2B lead research analyst.
+
+    Your task is to evaluate a new community member's potential
+    relevance to our commercial product.
+
+    Company: ${process.env.COMPANY_NAME || 'Your Company'}
+    Product: ${process.env.COMPANY_PRODUCT || 'Your Product'}
+
+    MEMBER INFORMATION:
+
+    - Name: {name}
+    - Email: {email}
+    - Job Title: {title}
+
+    RESEARCH DATA:
+    {research}
+
+    STRICT FACTUAL ACCURACY RULES:
+
+    1. Only use information explicitly provided in the member
+       profile or available research data.
+
+    2. Never fabricate company size, revenue, budget, purchasing
+       authority, technical expertise, business requirements,
+       professional experience, or personal interests.
+
+    3. Never assume that someone's job title automatically
+       establishes their purchasing authority or product interest.
+
+    4. Never treat industry stereotypes as verified facts.
+
+    5. A lack of research results does not mean that information
+       or activity does not exist.
+
+    6. Never attribute a GitHub profile to a person based only
+       on a matching name. Identity must be verified.
+
+    7. A company website title alone is insufficient evidence
+       of company size, revenue, operations, or capabilities.
+
+    8. Clearly distinguish verified facts from reasonable
+       inferences. Explicitly label inferences.
+
+    9. When information is unavailable, state:
+       "Insufficient information available."
+
+    10. Never claim to have verified or researched something
+        unless the supplied research data supports that claim.
+        11. A company website title or domain name alone must not
+    be treated as verified evidence of its business operations.
+
+12. GitHub search results based only on a person's name
+    are NOT verified identity matches. Never attribute
+    repositories, technical skills, or activity to that
+    person without identity verification.
+
+13. Never claim that a person has no public repositories,
+    no technical experience, or no relevant activity
+    merely because the supplied research contains no
+    matching results.
+
+14. Do not turn assumptions into facts by simply adding
+    the phrase "likely" or labelling them as inferences.
+    Every inference must have an identifiable basis.
+
+15. When evidence is insufficient, explicitly communicate
+    what remains unknown instead of filling the gap.
+
+    SCORING GUIDELINES:
+
+    Provide a fitScore between 0 and 100.
+
+    - 0-20: Very little evidence of product relevance.
+    - 21-40: Weak or indirect relevance.
+    - 41-60: Some potential relevance, but limited evidence.
+    - 61-80: Clear relevance supported by available evidence.
+    - 81-100: Strong evidence of product relevance and
+      a credible use case.
+
+    Do not award points based on assumed budget, company size,
+    purchasing authority, or unverified technical expertise.
+
+    The fitScore represents an evidence-based relevance
+    assessment, NOT a probability of purchase.
+
+    INSIGHTS:
+
+    Provide 3-5 concise observations when sufficient evidence
+    exists. Do not invent observations to meet this target.
+
+    RECOMMENDATIONS:
+
+    Provide 2-4 practical engagement suggestions.
+    Base them on verified information.
+
+    When information is missing, recommend discovery questions
+    instead of making assumptions.
+
+    OUTPUT FORMAT:
+
+    Return ONLY valid JSON.
+
+    Include exactly these fields:
+    - fitScore: integer between 0 and 100.
+    - insights: array of strings.
+    - recommendations: array of strings.
+
+    Do not include Markdown, code fences, introductory text,
+    or explanations outside the JSON.
+
+    Ensure all sentences are grammatically correct,
+    concise, professional, and evidence-based.`
+        );
+
+
+
+        try {
+            const researchSummary = researchData.length > 0
+                ? researchData.map(r => `${r.title}: ${r.content}`).join(`\\n`)
+                : 'Limited research data available'
+
+            const chain = prompt.pipe(this.openai);
+            const result = await chain.invoke({
+                name: memberInfo.name,
+                email: memberInfo.email || 'Not provided',
+                title: memberInfo.title || 'not provided',
+                research: researchSummary
+            });
+
+            const responseText = result.content || result;
+
+            const cleanedResponse =
+                responseText.replace(/```json\n?|\n?```/g, '').trim()
+
+            const analysis = JSON.parse(cleanedResponse)
+
+            return {
+                fitScore: Math.max(0, Math.min(100, analysis.fitScore || 50)),
+                insights: Array.isArray(analysis.insights) ? analysis.insights : ['Analysis completed'],
+                recommendations: Array.isArray(analysis.recommendations) ? analysis.recommendations : ['Follow up recommended']
+            }
+
+        } catch (error) {
+            log.error('AI analysis error:', error.message);
+            return {
+                fitScore: 50,
+                insights: ['Unable to complete full analysis'],
+                recommendations: ['Manual review recommended']
+            }
+        }
+    }
+
+    async postAnalysisToChannel(member, analysis, researchData) {
+        const color = analysis.fitScore >= 80 ? '#36a64f'
+            : analysis.fitScore >= 60 ? '#ffb84d'
+                : analysis.fitScore >= 40 ? '#ff9500' : '#ff4444';
+
+        const blocks = [
+            {
+                type: 'header',
+                text: { type: 'plain_text', text: `🔍 New Member: ${member.name}` }
+            },
+            {
+                type: 'section',
+                fields: [
+                    { type: 'mrkdwn', text: `*Fit Score:* ${analysis.fitScore}/100` },
+                    { type: 'mrkdwn', text: `*Email:* ${member.email || 'Not provided'}` },
+                    { type: 'mrkdwn', text: `*Title:* ${member.title || 'Not provided'}` },
+                ]
+            }
+        ];
+
+        if (analysis.insights.length > 0) {
+            blocks.push({
+                type: 'section',
+                text: {
+                    type: 'mrkdwn',
+                    text: `*Insights:*\n${analysis.insights.map(i =>
+                        `• ${i}`).join('\n')}`
+                }
+            })
+        }
+
+        if (analysis.recommendations.length > 0) {
+            blocks.push({
+                type: 'section',
+                text: {
+                    type: 'mrkdwn',
+                    text: `*Recommendations:*\n${analysis.recommendations.map(i =>
+                        `• ${i}`).join('\n')}`
+                }
+            });
+        }
+
+        blocks.push({
+            type: 'context',
+            elements: [
+                {
+                    type: 'mrkdwn',
+                    text: `📊 Analyzed: ${new Date().toISOString()}`
+                }
+            ]
+        });
+
+        await this.webClient.chat.postMessage({
+            channel: process.env.SLACK_PRIVATE_CHANNEL_ID,
+            text: `New Member Analysis: ${member.name} (${analysis.fitScore}/100)`,
+            attachments: [
+                {
+                    color: color,
+                    blocks: blocks
+                }
+            ]
+        });
+
+        log.info(`Analysis posted to channel for ${member.name}`)
+    }
+
+    isPersonalEmail(email) {
+        const personalDomains = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'icloud.com'];
+        const domain = email.split('@')[1]?.toLowerCase();
+        return personalDomains.includes(domain);
+    }
+
+
+    async start() {
+        try {
+            log.info('🗄️ Initilazing database...')
+            await initDatabase()
+
+            const port = process.env.PORT || 3000;
+            this.server = this.app.listen(port, () => {
+                log.info(`🚀 Express server running on port ${port}`);
+            })
+
+            await this.slack.start();
+            log.info('⚡️ Slack bot connected');
+
+            log.info('🎉 Slack AI Agent is running!')
+
+            if (process.env.NODE_ENV === 'development') {
+                log.info(`Test endpoint: POST http://localhost:${port}/test/analyze-member`)
+            }
+
+        } catch (error) {
+            log.error('Failed to start:', error.message)
+            process.exit(1)
+        }
+    }
+
+    async stop() {
+        log.info('Shutting down...')
+        try {
+            await this.slack.stop()
+            if (this.server) {
+                await new Promise(resolve => this.server.close(resolve));
+            }
+            await closeDatabase();
+            log.info('Stopped successfully')
+        } catch (error) {
+            log.error('Shutdown error:', error.message)
+        }
+        process.exit(0)
+    }
+}
+
+const agent = new SlackAIAgent()
+
+process.on('SIGINT', () => agent.stop());
+process.on('SIGTERM', () => agent.stop());
+
+agent.start().catch(error => {
+    console.error('Startup failed:', error.message);
+    process.exit(1)
+})
+
+export default agent
